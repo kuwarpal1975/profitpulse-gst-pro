@@ -1,0 +1,292 @@
+// ProfitPulse GST Pro - Prisma Schema
+// PostgreSQL + Prisma ORM
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── ENUMS ───────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ACCOUNTANT
+  CA_FIRM
+  BUSINESS
+  ADMIN
+}
+
+enum SubscriptionPlan {
+  FREE
+  STARTER
+  PROFESSIONAL
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  INACTIVE
+  TRIAL
+  EXPIRED
+  CANCELLED
+}
+
+enum ReconciliationStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum InvoiceMatchStatus {
+  MATCHED
+  MISSING_IN_2B
+  MISSING_IN_PR
+  GSTIN_MISMATCH
+  AMOUNT_MISMATCH
+  DUPLICATE
+  PARTIAL_MATCH
+}
+
+enum PaymentStatus {
+  PENDING
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+// ─── USER & ORGANIZATION ─────────────────────────────────────────────────────
+
+model Organization {
+  id            String   @id @default(cuid())
+  name          String
+  gstin         String?  @unique
+  pan           String?
+  address       String?
+  state         String?
+  stateCode     String?
+  email         String   @unique
+  phone         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  users         User[]
+  reconciliations Reconciliation[]
+  subscriptions Subscription[]
+  invoices      Invoice[]
+
+  @@map("organizations")
+}
+
+model User {
+  id              String   @id @default(cuid())
+  email           String   @unique
+  passwordHash    String
+  name            String
+  role            UserRole @default(BUSINESS)
+  organizationId  String
+  isEmailVerified Boolean  @default(false)
+  lastLoginAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization    Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  sessions        Session[]
+  reconciliations Reconciliation[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+// ─── SUBSCRIPTION & BILLING ──────────────────────────────────────────────────
+
+model Subscription {
+  id               String             @id @default(cuid())
+  organizationId   String
+  plan             SubscriptionPlan   @default(FREE)
+  status           SubscriptionStatus @default(TRIAL)
+  razorpaySubId    String?            @unique
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  trialEndsAt      DateTime?
+  cancelledAt      DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  organization     Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payments         Payment[]
+
+  @@map("subscriptions")
+}
+
+model Payment {
+  id               String        @id @default(cuid())
+  subscriptionId   String
+  razorpayOrderId  String        @unique
+  razorpayPaymentId String?
+  amount           Decimal       @db.Decimal(10, 2)
+  currency         String        @default("INR")
+  status           PaymentStatus @default(PENDING)
+  plan             SubscriptionPlan
+  billingPeriodStart DateTime
+  billingPeriodEnd   DateTime
+  metadata         Json?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  subscription     Subscription  @relation(fields: [subscriptionId], references: [id])
+
+  @@map("payments")
+}
+
+// ─── GST RECONCILIATION ──────────────────────────────────────────────────────
+
+model Reconciliation {
+  id               String               @id @default(cuid())
+  organizationId   String
+  userId           String
+  name             String
+  taxPeriod        String               // e.g., "2024-03"
+  status           ReconciliationStatus @default(PENDING)
+  purchaseRegisterFile String?          // S3/storage path
+  gstr2bFile       String?
+  totalPRInvoices  Int                  @default(0)
+  total2BInvoices  Int                  @default(0)
+  matchedCount     Int                  @default(0)
+  missingIn2BCount Int                  @default(0)
+  missingInPRCount Int                  @default(0)
+  mismatchCount    Int                  @default(0)
+  duplicateCount   Int                  @default(0)
+  totalITCClaimed  Decimal              @default(0) @db.Decimal(15, 2)
+  totalITCAvailable Decimal             @default(0) @db.Decimal(15, 2)
+  itcDifference    Decimal              @default(0) @db.Decimal(15, 2)
+  processingTime   Int?                 // milliseconds
+  errorMessage     String?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  organization     Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user             User                 @relation(fields: [userId], references: [id])
+  invoices         Invoice[]
+  report           ReconciliationReport?
+
+  @@map("reconciliations")
+}
+
+model Invoice {
+  id               String             @id @default(cuid())
+  reconciliationId String
+  organizationId   String
+
+  // Supplier Info
+  supplierGstin    String
+  supplierName     String?
+  supplierStateCode String?
+
+  // Invoice Details
+  invoiceNumber    String
+  invoiceDate      DateTime
+  invoiceType      String             @default("B2B") // B2B, B2BUR, CDNR, etc.
+
+  // Amounts
+  taxableAmount    Decimal            @db.Decimal(15, 2)
+  igst             Decimal            @default(0) @db.Decimal(15, 2)
+  cgst             Decimal            @default(0) @db.Decimal(15, 2)
+  sgst             Decimal            @default(0) @db.Decimal(15, 2)
+  cess             Decimal            @default(0) @db.Decimal(15, 2)
+  totalAmount      Decimal            @db.Decimal(15, 2)
+
+  // Match Info
+  matchStatus      InvoiceMatchStatus @default(MISSING_IN_2B)
+  source           String             // "PR" | "2B" | "BOTH"
+  matchedInvoiceId String?
+  mismatchReasons  Json?              // Array of mismatch reasons
+
+  // PR-specific
+  prInvoiceNumber  String?
+  prInvoiceDate    DateTime?
+  prTaxableAmount  Decimal?           @db.Decimal(15, 2)
+  prIgst           Decimal?           @db.Decimal(15, 2)
+  prCgst           Decimal?           @db.Decimal(15, 2)
+  prSgst           Decimal?           @db.Decimal(15, 2)
+  prCess           Decimal?           @db.Decimal(15, 2)
+
+  // 2B-specific
+  gstr2bInvoiceNumber String?
+  gstr2bDate       DateTime?
+  gstr2bTaxableAmount Decimal?        @db.Decimal(15, 2)
+  gstr2bIgst       Decimal?          @db.Decimal(15, 2)
+  gstr2bCgst       Decimal?          @db.Decimal(15, 2)
+  gstr2bSgst       Decimal?          @db.Decimal(15, 2)
+  gstr2bCess       Decimal?          @db.Decimal(15, 2)
+
+  // Differences
+  taxableDiff      Decimal?           @db.Decimal(15, 2)
+  igstDiff         Decimal?           @db.Decimal(15, 2)
+  cgstDiff         Decimal?           @db.Decimal(15, 2)
+  sgstDiff         Decimal?           @db.Decimal(15, 2)
+  cessDiff         Decimal?           @db.Decimal(15, 2)
+
+  itcEligible      Boolean            @default(true)
+  remarks          String?
+  createdAt        DateTime           @default(now())
+
+  reconciliation   Reconciliation     @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+  organization     Organization       @relation(fields: [organizationId], references: [id])
+
+  @@index([reconciliationId, matchStatus])
+  @@index([supplierGstin])
+  @@map("invoices")
+}
+
+model ReconciliationReport {
+  id               String   @id @default(cuid())
+  reconciliationId String   @unique
+  summary          Json     // Summary stats
+  matchedData      Json?    // Matched invoices summary
+  mismatches       Json?    // Detailed mismatch report
+  recommendations  Json?    // AI-generated recommendations
+  generatedAt      DateTime @default(now())
+  excelPath        String?  // Export path
+  pdfPath          String?
+
+  reconciliation   Reconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+
+  @@map("reconciliation_reports")
+}
+
+// ─── AUDIT & NOTIFICATIONS ───────────────────────────────────────────────────
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String
+  action    String
+  entity    String
+  entityId  String?
+  oldData   Json?
+  newData   Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@map("audit_logs")
+}
